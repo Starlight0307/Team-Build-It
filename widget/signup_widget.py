@@ -5,9 +5,11 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFrame,
 from PyQt6.QtCore import pyqtSignal, Qt, QThread, pyqtSlot
 from PyQt6.QtGui import QColor
 
-from data.db import (user_exists_by_username, get_username_by_email,
+from data.db import (last_email_send_error, user_exists_by_username,
                       request_signup_otp, verify_signup_otp, finalize_signup)
 from widget import lumi_dialog   # 앱 공통 루미 팝업(QMessageBox/QInputDialog 대신)
+import calendar
+from datetime import date
 
 EMAIL_AUTH_AVAILABLE = True  # Supabase가 직접 코드 발송을 처리 (항상 사용 가능)
 
@@ -112,7 +114,7 @@ class EmailSendThread(QThread):
         # 스레드 안에서 예외가 새어 나가면 PyQt가 앱 전체를 강제 종료하므로 여기서 잡는다
         try:
             ok = request_signup_otp(self.email)
-            msg = "" if ok else "인증코드 발송에 실패했습니다."
+            msg = "" if ok else (last_email_send_error() or "인증코드 발송에 실패했습니다.")
         except Exception as e:
             ok, msg = False, str(e)
         self.done.emit(ok, msg)
@@ -126,7 +128,9 @@ class SignupWidget(QWidget):
         super().__init__(parent)
         self._email_verified = False
         self._signup_token = None
+        self._code_email = ""   # 인증코드를 보낸 이메일 — 보낸 뒤 입력칸을 고쳐도 이 주소로 확인한다
         self._send_thread = None
+        self._gen = 0         # 입력을 초기화할 때마다 올린다 — 그 전에 보낸 요청의 결과는 버린다
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._build_ui()
         self.update_theme(True)
@@ -266,8 +270,8 @@ class SignupWidget(QWidget):
         # 인증코드 입력 + 확인
         r_code = QHBoxLayout(); r_code.setSpacing(6)
         self.input_code = QLineEdit()
-        self.input_code.setPlaceholderText("6자리 인증코드 입력")
-        self.input_code.setMaxLength(6)
+        self.input_code.setPlaceholderText("이메일로 받은 인증코드")
+        self.input_code.setMaxLength(10)   # 자릿수는 Supabase 설정(6~10자리)을 따른다
         r_code.addWidget(self.input_code)
         self.btn_verify_code = QPushButton("확인")
         self.btn_verify_code.setObjectName("BtnCheck")
@@ -282,7 +286,7 @@ class SignupWidget(QWidget):
         self._lbl(L, "생년월일"); L.addSpacing(4)
         r_bd = QHBoxLayout(); r_bd.setSpacing(6)
         self.combo_y = QComboBox(); self.combo_y.addItem("년도")
-        for y in range(2025, 1919, -1): self.combo_y.addItem(str(y))
+        for y in range(date.today().year, 1919, -1): self.combo_y.addItem(str(y))
         r_bd.addWidget(self.combo_y, 3)
         self.combo_m = QComboBox(); self.combo_m.addItem("월")
         for m in range(1, 13): self.combo_m.addItem(str(m))
@@ -290,15 +294,18 @@ class SignupWidget(QWidget):
         self.combo_d = QComboBox(); self.combo_d.addItem("일")
         for d in range(1, 32): self.combo_d.addItem(str(d))
         r_bd.addWidget(self.combo_d, 2)
+        # 년·월을 바꾸면 그 달에 있는 날까지만 고를 수 있게 한다 (2월 31일 같은 날짜 방지)
+        self.combo_y.currentIndexChanged.connect(self._refresh_days)
+        self.combo_m.currentIndexChanged.connect(self._refresh_days)
         L.addLayout(r_bd)
         L.addSpacing(18)
 
         # 가입/취소 버튼
         r_btn = QHBoxLayout(); r_btn.setSpacing(8)
-        btn_ok = QPushButton("가입하기"); btn_ok.setObjectName("P")
-        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_ok.clicked.connect(self._handle_signup)
-        r_btn.addWidget(btn_ok)
+        self.btn_signup = QPushButton("가입하기"); self.btn_signup.setObjectName("P")
+        self.btn_signup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_signup.clicked.connect(self._handle_signup)
+        r_btn.addWidget(self.btn_signup)
         btn_cl = QPushButton("취소"); btn_cl.setObjectName("Cancel")
         btn_cl.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cl.clicked.connect(self.go_login)
@@ -316,6 +323,22 @@ class SignupWidget(QWidget):
         L.addLayout(r_li)
 
         cl.addWidget(self.card)
+
+    def _refresh_days(self):
+        yr, mo = self.combo_y.currentText(), self.combo_m.currentText()
+        if not mo.isdigit():
+            last = 31
+        else:
+            year = int(yr) if yr.isdigit() else 2000   # 년도를 안 골랐으면 윤년 기준(2월 29일까지)
+            last = calendar.monthrange(year, int(mo))[1]
+        cur = self.combo_d.currentIndex()   # 0 = "일"
+        self.combo_d.blockSignals(True)
+        while self.combo_d.count() - 1 > last:
+            self.combo_d.removeItem(self.combo_d.count() - 1)
+        while self.combo_d.count() - 1 < last:
+            self.combo_d.addItem(str(self.combo_d.count()))
+        self.combo_d.setCurrentIndex(min(cur, last))
+        self.combo_d.blockSignals(False)
 
     def _lbl(self, layout, text):
         l = QLabel(text); l.setObjectName("Lbl"); layout.addWidget(l)
@@ -336,13 +359,27 @@ class SignupWidget(QWidget):
                else self.combo_domain.currentText())
         return f"{eid}@{dom}" if eid and dom else ""
 
+    def _run(self, fn, on_done):
+        from widget.auth_style import run_in_background
+        run_in_background(self, fn, on_done)
+
     def _check_id(self):
         uid = self.input_id.text().strip()
         if not uid:
             self._set_msg(self.msg_id, "아이디를 입력하세요."); return
         if not (6 <= len(uid) <= 20):
             self._set_msg(self.msg_id, "6~20자로 입력하세요."); return
-        if user_exists_by_username(uid):
+        self.btn_check.setEnabled(False)
+        self._set_msg(self.msg_id, "확인하고 있어요...", ok=True)
+        self._run(lambda: user_exists_by_username(uid), lambda exists: self._on_check_id(uid, exists))
+
+    def _on_check_id(self, uid, exists):
+        self.btn_check.setEnabled(True)
+        if uid != self.input_id.text().strip():   # 확인하는 사이에 아이디를 고쳤다
+            self.msg_id.setText(""); return
+        if exists is None or isinstance(exists, Exception):
+            self._set_msg(self.msg_id, "확인하지 못했어요. 인터넷 연결을 확인하세요.")
+        elif exists:
             self._set_msg(self.msg_id, "이미 사용 중인 아이디입니다.")
         else:
             self._set_msg(self.msg_id, "사용 가능한 아이디입니다.", ok=True)
@@ -351,11 +388,9 @@ class SignupWidget(QWidget):
         email = self._get_email()
         if not email or "." not in email.split("@")[-1]:
             self._set_msg(self.msg_email, "올바른 이메일 주소를 입력하세요."); return
-        # profiles 기준(실제 가입 완료자)으로 중복 확인 — 인증코드만 받고 가입을
-        # 완료하지 않은 이메일(auth.users엔 있지만 profiles엔 없음)은 다시 쓸 수 있어야 한다
-        if get_username_by_email(email):
-            self._set_msg(self.msg_email, "이미 사용 중인 이메일입니다."); return
-
+        # 이미 가입된 이메일인지는 여기서 알 수 없다 — 로그인 없이 묻는 조회는 보안 점검(2026-11-03)
+        # 으로 막았다. 가입된 이메일이면 코드 확인이 실패하므로 그때 안내한다(_verify_email_code).
+        self._code_email = email
         self._email_verified = False
         self._signup_token = None
         self.msg_code.setText("")
@@ -372,17 +407,26 @@ class SignupWidget(QWidget):
         self.btn_send_code.setEnabled(True)
         self.btn_send_code.setText("인증코드 재발송" if ok else "인증코드 발송")
         if ok:
-            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (5분 내 입력)", ok=True)
+            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (1시간 안에 입력)", ok=True)
         else:
-            self._set_msg(self.msg_email, f"발송 실패: {msg}")
+            self._set_msg(self.msg_email, msg)
 
     def _verify_email_code(self):
-        email = self._get_email()
+        email = self._code_email or self._get_email()
         code  = self.input_code.text().strip()
         if not code:
             self._set_msg(self.msg_code, "인증코드를 입력하세요."); return
+        if not code.isdigit() or not (6 <= len(code) <= 10):
+            self._set_msg(self.msg_code, "메일에 적힌 숫자 인증코드를 그대로 입력하세요."); return
 
-        token = verify_signup_otp(email, code)
+        self.btn_verify_code.setEnabled(False)
+        self._set_msg(self.msg_code, "확인하고 있어요...", ok=True)
+        self._run(lambda: verify_signup_otp(email, code), self._on_verify_code)
+
+    def _on_verify_code(self, token):
+        self.btn_verify_code.setEnabled(True)
+        if isinstance(token, Exception):
+            token = None
         if token:
             self._email_verified = True
             self._signup_token = token
@@ -393,7 +437,11 @@ class SignupWidget(QWidget):
         else:
             self._email_verified = False
             self._signup_token = None
-            self._set_msg(self.msg_code, "인증코드가 올바르지 않거나 만료되었습니다.")
+            # 이미 가입된 이메일로 코드를 받으면 가입용이 아닌 로그인용 코드가 와서 여기서 실패한다
+            self._set_msg(self.msg_code,
+                          "인증코드가 맞지 않거나 만료됐어요.\n"
+                          "이미 가입한 이메일이면 로그인하거나 아이디 찾기를 이용하세요.")
+            self.msg_code.setWordWrap(True)
 
     def _handle_signup(self):
         uid   = self.input_id.text().strip()
@@ -435,14 +483,33 @@ class SignupWidget(QWidget):
                                 "'인증코드 발송' 버튼을 눌러 인증을 진행하세요.")
             return
 
-        if user_exists_by_username(uid):
-            self._set_msg(self.msg_id, "이미 사용 중인 아이디입니다."); return
+        try:   # 비밀번호를 서버에 저장하기 전에 확인한다 — 저장 뒤에 날짜 오류로 실패하면 계정이 어중간하게 남는다
+            bd = date(int(yr), int(mo), int(dy))
+        except ValueError:
+            lumi_dialog.warning(self, "오류", "없는 날짜예요. 생년월일을 다시 선택하세요."); return
+        if bd > date.today():
+            lumi_dialog.warning(self, "오류", "생년월일이 오늘보다 뒤예요. 다시 선택하세요."); return
 
-        birthday = f"{yr}-{int(mo):02d}-{int(dy):02d}"
-        if not finalize_signup(self._signup_token, pw, uid, name, phone, birthday):
+        birthday = bd.isoformat()
+        token = self._signup_token
+
+        def work():
+            if user_exists_by_username(uid) is True:   # 확인 못 하면(None) 서버 가입 단계가 중복을 막는다
+                return "dup"
+            return "ok" if finalize_signup(token, pw, uid, name, phone, birthday) else "fail"
+
+        self.btn_signup.setEnabled(False)
+        self.btn_signup.setText("가입하는 중...")
+        self._run(work, self._on_signup_done)
+
+    def _on_signup_done(self, result):
+        self.btn_signup.setEnabled(True)
+        self.btn_signup.setText("가입하기")
+        if result == "dup":
+            self._set_msg(self.msg_id, "이미 사용 중인 아이디입니다."); return
+        if result != "ok":
             lumi_dialog.warning(self, "오류", "회원가입을 완료하지 못했습니다. 다시 시도해주세요.")
             return
-
         lumi_dialog.information(self, "가입 완료", "회원가입이 완료되었습니다!")
         self.clear_fields()
         self.signup_success.emit()
@@ -455,8 +522,13 @@ class SignupWidget(QWidget):
         return True, ""
 
     def clear_fields(self):
+        self._gen += 1   # 아직 돌고 있는 요청의 결과는 화면에 반영하지 않는다
+        self.btn_check.setEnabled(True)
+        self.btn_signup.setEnabled(True)
+        self.btn_signup.setText("가입하기")
         self._email_verified = False
         self._signup_token = None
+        self._code_email = ""
         for w in [self.input_id, self.input_pw, self.input_pw2,
                   self.input_name, self.input_phone, self.input_email,
                   self.input_domain_custom, self.input_code]:

@@ -11,6 +11,39 @@ from settings.theme import glass_enabled
 CARD_WIDTH = 390
 
 
+def run_in_background(owner, fn, on_done):
+    """서버 요청 fn()을 화면 밖 스레드에서 돌리고, 끝나면 화면 스레드에서 on_done(결과)를 부른다.
+    기다리는 동안 화면이 굳지 않게 하려고 쓴다. fn이 예외를 던지면 결과로 그 예외 객체가 온다.
+
+    owner(화면 위젯)에 _gen 값이 있으면, 요청을 보낸 뒤 그 값이 바뀐 경우(입력 초기화 등)
+    결과를 버린다 — 지운 화면에 늦게 온 결과가 뜨지 않게."""
+    from PyQt6.QtCore import QThread, pyqtSignal
+
+    class _Task(QThread):
+        done = pyqtSignal(object)
+
+        def run(self):
+            # 스레드 안에서 예외가 새어 나가면 PyQt가 앱 전체를 강제 종료하므로 여기서 잡는다
+            try:
+                result = fn()
+            except Exception as e:
+                result = e
+            self.done.emit(result)
+
+    gen = getattr(owner, "_gen", 0)
+    task = _Task()
+    tasks = owner.__dict__.setdefault("_bg_tasks", set())   # 끝나기 전에 사라지지 않게 잡아 둔다
+    tasks.add(task)
+
+    def finished(result):
+        tasks.discard(task)
+        task.deleteLater()
+        if getattr(owner, "_gen", 0) == gen:
+            on_done(result)
+    task.done.connect(finished)
+    task.start()
+
+
 def add_eye_toggle(line_edit):
     """비밀번호 입력칸 오른쪽 안에 "보기/숨김" 버튼을 붙인다 (로그인 화면과 같은 모양)."""
     from PyQt6.QtWidgets import QHBoxLayout, QPushButton

@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFrame,
 from PyQt6.QtCore import pyqtSignal, Qt, QEvent, QObject, QThread, pyqtSlot, QTimer, QPointF, QRectF, QSize
 from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QPixmap, QRadialGradient
 
-from data.db import verify_login
+from data.db import verify_login, LoginLockedError
 from settings.theme import glass_enabled
 from widget import icons
 from widget.account_link_dialog import kakao_symbol
@@ -192,6 +192,8 @@ class PasswordLoginWorker(QThread):
         try:
             ok = verify_login(self._uid, self._pw, remember=self._remember)
             self.result_ready.emit(bool(ok), "" if ok else "아이디 또는 비밀번호가 틀렸습니다.")
+        except LoginLockedError as e:
+            self.result_ready.emit(False, str(e))
         except Exception as e:
             self.result_ready.emit(False, f"로그인 중 문제가 생겼어요: {e}")
 

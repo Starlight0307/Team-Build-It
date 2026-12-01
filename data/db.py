@@ -625,6 +625,11 @@ def encrypt_existing_chats(user_id: str = None) -> int:
 # 🔐 회원 인증 (Supabase Auth)
 # ==========================================
 
+class LoginLockedError(Exception):
+    """같은 아이디로 15분 안에 10번 넘게 틀려 서버가 잠시 막은 상태.
+    서버의 rpc_login_email이 이때 'login_locked' 오류를 낸다 (2026-12-01 서버에 적용)."""
+
+
 def _login_email(username: str, password: str):
     """아이디 + 비밀번호가 맞을 때만 그 계정의 이메일을 받는다 (틀리면 None).
 
@@ -643,6 +648,8 @@ def _login_email(username: str, password: str):
     )
     if resp.status_code == 404:
         return _rpc("rpc_get_email_by_username", {"p_username": username})
+    if resp.status_code >= 400 and "login_locked" in resp.text:   # 서버 잠금 (LoginLockedError 참고)
+        raise LoginLockedError("로그인 시도가 너무 많아 잠시 막혔어요. 15분 뒤에 다시 시도해주세요.")
     resp.raise_for_status()
     return resp.json()
 
@@ -669,6 +676,8 @@ def verify_login(username: str, password: str, remember: bool = True) -> bool:
         set_session(data.get("access_token"), username, data.get("refresh_token"),
                     remember=remember, method="비밀번호")
         return True
+    except LoginLockedError:
+        raise   # 화면에서 "틀렸습니다" 대신 잠금 안내를 보여준다
     except Exception as e:
         print(f"[로그인 오류] {e}")
         return False
@@ -679,13 +688,13 @@ def check_login(username: str, password: str) -> bool:
     return verify_login(username, password)
 
 
-def user_exists_by_username(username: str) -> bool:
-    """아이디 중복 확인"""
+def user_exists_by_username(username: str) -> bool | None:
+    """아이디 중복 확인. 서버에 닿지 못하면 None (False로 돌려주면 화면에 "사용 가능"으로 떴다)."""
     try:
         return bool(_rpc("rpc_username_exists", {"p_username": username}))
     except Exception as e:
         print(f"[중복확인 오류] {e}")
-        return False
+        return None
 
 
 def user_exists_by_email(email: str) -> bool:
@@ -723,6 +732,32 @@ def register_user(username, password, email, name, phone, birthday):
         print(f"[회원가입 오류] {e}")
 
 
+_last_email_send_error = ""
+
+
+def last_email_send_error() -> str:
+    """마지막 인증코드 발송이 실패한 이유(사용자에게 보여줄 문구). 성공했으면 빈 문자열."""
+    return _last_email_send_error
+
+
+def _note_email_send(resp) -> bool:
+    """인증코드 발송 응답을 보고 성공 여부를 돌려주고, 실패 이유를 기억해 둔다.
+    Supabase는 같은 이메일로 60초 안에 다시 보내면 429(over_email_send_rate_limit)로 거절한다."""
+    global _last_email_send_error
+    if resp.status_code < 400:
+        _last_email_send_error = ""
+        return True
+    if resp.status_code == 429:
+        import re
+        m = re.search(r"after (\d+) second", resp.text)
+        _last_email_send_error = (f"방금 보낸 코드가 있어요. {m.group(1)}초 뒤에 다시 보낼 수 있어요." if m
+                                  else "요청이 너무 많아요. 잠시 뒤에 다시 시도하세요.")
+    else:
+        _last_email_send_error = "인증코드를 보내지 못했어요. 이메일 주소를 확인하세요."
+        print(f"[인증코드 발송 오류] {resp.status_code} {resp.text[:200]}")
+    return False
+
+
 def request_signup_otp(email: str) -> bool:
     """회원가입 전 이메일 인증코드 발송 (Supabase 'Confirm signup' 템플릿의
     {{ .Token }}으로 인증코드가 이메일에 보인다 — 대시보드에서 템플릿에
@@ -736,8 +771,10 @@ def request_signup_otp(email: str) -> bool:
             json={"email": email, "create_user": True},
             timeout=10,
         )
-        return resp.status_code < 400
+        return _note_email_send(resp)
     except Exception as e:
+        global _last_email_send_error
+        _last_email_send_error = "인터넷 연결을 확인하세요."
         print(f"[회원가입 인증코드 발송 오류] {e}")
         return False
 
@@ -773,29 +810,20 @@ def finalize_signup(access_token: str, password: str, username: str, name: str, 
     만들어 둔다. /auth/v1/user는 auth.users의 메타데이터만 바꿀 뿐 이미
     만들어진 profiles 행은 건드리지 않으므로, rpc_finalize_signup_profile로
     따로 그 값을 실제 입력값으로 덮어써야 한다
-    (data/migrations/006_finalize_signup_profile.sql 참고)."""
-    try:
-        resp = requests.put(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={
-                "apikey": SUPABASE_ANON_KEY,
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            json={"password": password},
-            timeout=10,
-        )
-        if resp.status_code >= 400:
-            print(f"[회원가입 완료 오류] {resp.status_code} {resp.text[:300]}")
-            return False
+    (data/migrations/006_finalize_signup_profile.sql 참고).
 
-        resp2 = requests.post(
+    프로필(아이디 중복 확인 포함)을 먼저 채우고 비밀번호를 나중에 넣는다 — 아이디가
+    겹쳐 실패하면 비밀번호가 저장되지 않아, 같은 인증 세션으로 다른 아이디를 넣어
+    다시 시도할 수 있다."""
+    headers = {
+        "apikey": SUPABASE_ANON_KEY,
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(
             f"{SUPABASE_URL}/rest/v1/rpc/rpc_finalize_signup_profile",
-            headers={
-                "apikey": SUPABASE_ANON_KEY,
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             json={
                 "p_username": username,
                 "p_name": name,
@@ -804,8 +832,18 @@ def finalize_signup(access_token: str, password: str, username: str, name: str, 
             },
             timeout=10,
         )
-        if resp2.status_code >= 400 or resp2.json() is not True:
-            print(f"[회원가입 완료 오류] 프로필 반영 실패: {resp2.status_code} {resp2.text[:300]}")
+        if resp.status_code >= 400 or resp.json() is not True:
+            print(f"[회원가입 완료 오류] 프로필 반영 실패: {resp.status_code} {resp.text[:300]}")
+            return False
+
+        resp2 = requests.put(
+            f"{SUPABASE_URL}/auth/v1/user",
+            headers=headers,
+            json={"password": password},
+            timeout=10,
+        )
+        if resp2.status_code >= 400:
+            print(f"[회원가입 완료 오류] {resp2.status_code} {resp2.text[:300]}")
             return False
         return True
     except Exception as e:
@@ -849,8 +887,10 @@ def request_password_reset(email: str) -> bool:
             json={"email": email},
             timeout=10,
         )
-        return resp.status_code < 400
+        return _note_email_send(resp)
     except Exception as e:
+        global _last_email_send_error
+        _last_email_send_error = "인터넷 연결을 확인하세요."
         print(f"[비밀번호 재설정 코드 발송 오류] {e}")
         return False
 

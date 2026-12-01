@@ -4,8 +4,9 @@ from PyQt6.QtWidgets import (QScrollArea, QWidget, QVBoxLayout, QHBoxLayout, QFr
 from PyQt6.QtCore import pyqtSignal, Qt, QThread, pyqtSlot
 from PyQt6.QtGui import QColor
 
-from data.db import request_password_reset, verify_reset_code, apply_new_password
+from data.db import last_email_send_error, request_password_reset, verify_reset_code, apply_new_password, get_username_by_email
 from widget import lumi_dialog   # 앱 공통 루미 팝업(QMessageBox/QInputDialog 대신)
+from widget.auth_style import run_in_background
 
 EMAIL_AUTH_AVAILABLE = True  # Supabase가 직접 코드 발송을 처리 (항상 사용 가능)
 
@@ -82,7 +83,7 @@ class EmailSendThread(QThread):
 
     def run(self):
         ok = request_password_reset(self.email)
-        self.done.emit(ok, "" if ok else "발송에 실패했습니다.")
+        self.done.emit(ok, "" if ok else (last_email_send_error() or "발송에 실패했습니다."))
 
 
 class FindPwWidget(QWidget):
@@ -93,6 +94,7 @@ class FindPwWidget(QWidget):
         self._email_verified = False
         self._reset_token = None
         self._send_thread = None
+        self._gen = 0   # 입력을 초기화할 때마다 올린다 — 그 전에 보낸 요청의 결과는 버린다
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._build_ui()
         self.update_theme(True)
@@ -174,8 +176,8 @@ class FindPwWidget(QWidget):
         # 인증코드 입력 + 확인
         r_code = QHBoxLayout(); r_code.setSpacing(6)
         self.input_code = QLineEdit()
-        self.input_code.setPlaceholderText("8자리 인증코드 입력")
-        self.input_code.setMaxLength(8)
+        self.input_code.setPlaceholderText("이메일로 받은 인증코드")
+        self.input_code.setMaxLength(10)   # 자릿수는 Supabase 설정(6~10자리)을 따른다
         r_code.addWidget(self.input_code)
         self.btn_verify = QPushButton("확인")
         self.btn_verify.setObjectName("BtnCheck")
@@ -209,10 +211,10 @@ class FindPwWidget(QWidget):
         L.addWidget(self.msg_pw2); L.addSpacing(18)
 
         # 재설정 버튼
-        btn = QPushButton("비밀번호 재설정"); btn.setObjectName("P")
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.clicked.connect(self._handle_reset)
-        L.addWidget(btn); L.addSpacing(10)
+        self.btn_reset = QPushButton("비밀번호 재설정"); self.btn_reset.setObjectName("P")
+        self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset.clicked.connect(self._handle_reset)
+        L.addWidget(self.btn_reset); L.addSpacing(10)
 
         sep = QFrame(); sep.setObjectName("Sep"); sep.setFrameShape(QFrame.Shape.HLine)
         L.addWidget(sep); L.addSpacing(12)
@@ -259,17 +261,41 @@ class FindPwWidget(QWidget):
         self.btn_send_code.setEnabled(True)
         self.btn_send_code.setText("인증코드 재발송" if ok else "인증코드 발송")
         if ok:
-            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (5분 내 입력)", ok=True)
+            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (1시간 안에 입력)", ok=True)
         else:
-            self._set_msg(self.msg_email, f"발송 실패: {msg}")
+            self._set_msg(self.msg_email, msg)
 
     def _verify_code(self):
         email = self.input_email.text().strip()
         code  = self.input_code.text().strip()
         if not code:
             self._set_msg(self.msg_code, "인증코드를 입력하세요."); return
+        if not code.isdigit() or not (6 <= len(code) <= 10):
+            self._set_msg(self.msg_code, "메일에 적힌 숫자 인증코드를 그대로 입력하세요."); return
 
-        token = verify_reset_code(email, code)
+        uid = self.input_id.text().strip()
+
+        def work():
+            token = verify_reset_code(email, code)
+            # 입력한 아이디가 이 이메일 계정의 아이디인지 확인한다 (인증된 본인 세션으로만 읽힌다)
+            owner = get_username_by_email(email, token) if token else None
+            return token, owner
+
+        self.btn_verify.setEnabled(False)
+        self._set_msg(self.msg_code, "확인하고 있어요...", ok=True)
+        run_in_background(self, work, lambda r: self._on_verify_code(r, uid))
+
+    def _on_verify_code(self, result, uid):
+        self.btn_verify.setEnabled(True)
+        token, owner = (None, None) if isinstance(result, Exception) else result
+        if token:
+            if owner != uid:
+                self._email_verified = False
+                self._reset_token = None
+                self._set_msg(self.msg_code,
+                              "계정을 확인하지 못했어요. 잠시 뒤 다시 시도하세요." if owner is None
+                              else "아이디와 이메일이 같은 계정이 아니에요. 아이디를 확인하세요.")
+                return
         if token:
             self._email_verified = True
             self._reset_token = token
@@ -277,6 +303,8 @@ class FindPwWidget(QWidget):
             self.btn_send_code.setEnabled(False)
             self.btn_verify.setEnabled(False)
             self.input_code.setEnabled(False)
+            self.input_id.setEnabled(False)      # 확인한 아이디·이메일을 뒤에서 못 바꾸게
+            self.input_email.setEnabled(False)
         else:
             self._email_verified = False
             self._reset_token = None
@@ -307,7 +335,17 @@ class FindPwWidget(QWidget):
             self._set_msg(self.msg_pw2, "비밀번호가 일치하지 않습니다."); return
         self.msg_pw2.setText("")
 
-        if apply_new_password(self._reset_token, pw):
+        if not self.btn_reset.isEnabled():   # 이미 바꾸는 중 (엔터를 여러 번 누른 경우)
+            return
+        token = self._reset_token
+        self.btn_reset.setEnabled(False)
+        self.btn_reset.setText("바꾸는 중...")
+        run_in_background(self, lambda: apply_new_password(token, pw), self._on_reset_done)
+
+    def _on_reset_done(self, ok):
+        self.btn_reset.setEnabled(True)
+        self.btn_reset.setText("비밀번호 재설정")
+        if ok is True:
             lumi_dialog.information(self, "완료", "비밀번호가 재설정되었습니다!")
             self._go_back()
         else:
@@ -324,6 +362,9 @@ class FindPwWidget(QWidget):
         self.clear_fields(); self.go_login.emit()
 
     def clear_fields(self):
+        self._gen += 1   # 아직 돌고 있는 요청의 결과는 화면에 반영하지 않는다
+        self.btn_reset.setEnabled(True)
+        self.btn_reset.setText("비밀번호 재설정")
         self._email_verified = False
         self._reset_token = None
         for w in [self.input_id, self.input_email, self.input_code,
@@ -335,6 +376,8 @@ class FindPwWidget(QWidget):
         self.btn_send_code.setText("인증코드 발송")
         self.btn_verify.setEnabled(True)
         self.input_code.setEnabled(True)
+        self.input_id.setEnabled(True)
+        self.input_email.setEnabled(True)
 
     def update_theme(self, is_dark: bool):
         from widget.auth_style import overrides

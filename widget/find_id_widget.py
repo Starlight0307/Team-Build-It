@@ -4,7 +4,9 @@ from PyQt6.QtWidgets import (QScrollArea, QWidget, QVBoxLayout, QHBoxLayout, QFr
 from PyQt6.QtCore import pyqtSignal, Qt, QThread, pyqtSlot
 from PyQt6.QtGui import QColor
 
-from data.db import get_username_by_email, request_password_reset, verify_reset_code
+from data.db import last_email_send_error, get_username_by_email, request_password_reset, verify_reset_code
+
+from widget.auth_style import run_in_background
 
 EMAIL_AUTH_AVAILABLE = True  # Supabase가 직접 코드 발송을 처리 (항상 사용 가능)
 
@@ -81,7 +83,7 @@ class EmailSendThread(QThread):
         # 스레드 안에서 예외가 새어 나가면 PyQt가 앱 전체를 강제 종료하므로 여기서 잡는다
         try:
             ok = request_password_reset(self.email)
-            msg = "" if ok else "인증코드 발송에 실패했습니다."
+            msg = "" if ok else (last_email_send_error() or "인증코드 발송에 실패했습니다.")
         except Exception as e:
             ok, msg = False, str(e)
         self.done.emit(ok, msg)
@@ -95,6 +97,7 @@ class FindIdWidget(QWidget):
         self._email_verified = False
         self._verify_token = None   # 이메일 인증으로 받은 본인 세션 — 이걸로만 내 아이디를 조회할 수 있다
         self._send_thread = None
+        self._gen = 0   # 입력을 초기화할 때마다 올린다 — 그 전에 보낸 요청의 결과는 버린다
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._build_ui()
         self.update_theme(True)
@@ -162,8 +165,8 @@ class FindIdWidget(QWidget):
         # 인증코드 입력 + 확인
         r_code = QHBoxLayout(); r_code.setSpacing(6)
         self.input_code = QLineEdit()
-        self.input_code.setPlaceholderText("6자리 인증코드 입력")
-        self.input_code.setMaxLength(6)
+        self.input_code.setPlaceholderText("이메일로 받은 인증코드")
+        self.input_code.setMaxLength(10)   # 자릿수는 Supabase 설정(6~10자리)을 따른다
         r_code.addWidget(self.input_code)
         self.btn_verify = QPushButton("확인")
         self.btn_verify.setObjectName("BtnCheck")
@@ -192,10 +195,10 @@ class FindIdWidget(QWidget):
         L.addSpacing(16)
 
         # 아이디 찾기 버튼
-        btn = QPushButton("아이디 찾기"); btn.setObjectName("P")
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.clicked.connect(self._handle_find)
-        L.addWidget(btn)
+        self.btn_find = QPushButton("아이디 찾기"); self.btn_find.setObjectName("P")
+        self.btn_find.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_find.clicked.connect(self._handle_find)
+        L.addWidget(self.btn_find)
         L.addSpacing(10)
 
         sep = QFrame(); sep.setObjectName("Sep"); sep.setFrameShape(QFrame.Shape.HLine)
@@ -241,17 +244,26 @@ class FindIdWidget(QWidget):
         self.btn_send_code.setEnabled(True)
         self.btn_send_code.setText("인증코드 재발송" if ok else "인증코드 발송")
         if ok:
-            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (5분 내 입력)", ok=True)
+            self._set_msg(self.msg_email, "✓ 인증코드가 발송되었습니다. (1시간 안에 입력)", ok=True)
         else:
-            self._set_msg(self.msg_email, f"발송 실패: {msg}")
+            self._set_msg(self.msg_email, msg)
 
     def _verify_code(self):
         email = self.input_email.text().strip()
         code  = self.input_code.text().strip()
         if not code:
             self._set_msg(self.msg_code, "인증코드를 입력하세요."); return
+        if not code.isdigit() or not (6 <= len(code) <= 10):
+            self._set_msg(self.msg_code, "메일에 적힌 숫자 인증코드를 그대로 입력하세요."); return
 
-        token = verify_reset_code(email, code)
+        self.btn_verify.setEnabled(False)
+        self._set_msg(self.msg_code, "확인하고 있어요...", ok=True)
+        run_in_background(self, lambda: verify_reset_code(email, code), self._on_verify_code)
+
+    def _on_verify_code(self, token):
+        self.btn_verify.setEnabled(True)
+        if isinstance(token, Exception):
+            token = None
         self._verify_token = token
         if token:
             self._email_verified = True
@@ -274,7 +286,16 @@ class FindIdWidget(QWidget):
             self.lbl_err.setText("이메일 인증을 먼저 완료하세요.")
             return
 
-        username = get_username_by_email(email, self._verify_token)
+        token = self._verify_token
+        self.btn_find.setEnabled(False)
+        self.btn_find.setText("찾는 중...")
+        run_in_background(self, lambda: get_username_by_email(email, token), self._on_find_done)
+
+    def _on_find_done(self, username):
+        self.btn_find.setEnabled(True)
+        self.btn_find.setText("아이디 찾기")
+        if isinstance(username, Exception):
+            username = None
         if username:
             self.lbl_result.setText(username)
             self.result_box.show()
@@ -287,6 +308,9 @@ class FindIdWidget(QWidget):
         self.clear_fields(); self.go_login.emit()
 
     def clear_fields(self):
+        self._gen += 1   # 아직 돌고 있는 요청의 결과는 화면에 반영하지 않는다
+        self.btn_find.setEnabled(True)
+        self.btn_find.setText("아이디 찾기")
         self.input_email.clear()
         self.input_code.clear()
         self._email_verified = False
